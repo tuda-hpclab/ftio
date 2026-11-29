@@ -125,17 +125,26 @@ def main(args: list[str] = sys.argv) -> None:
         "its run (same rank count, similar period) joins that phase's family "
         "instead of being assigned on its own",
     )
+    parser.add_argument(
+        "--run-shift",
+        action="store_true",
+        help="with --matcher assignment: if a run's phases cannot all be placed, "
+        "compare its periods after one common factor (strong scaling between "
+        "distant rank counts, e.g. 2 -> 32)",
+    )
     phase_model_args, ftio_args = parser.parse_known_args(
         args[1:]
     )  # the rest goes to FTIO
 
     print_info("Phase_model", False)
 
-    if phase_model_args.recurrences and phase_model_args.matcher != "assignment":
-        console.print(
-            "[red]--- Error --- [/]\n[red]-> --recurrences needs --matcher assignment.[/]"
-        )
-        sys.exit(1)
+    for flag in ("recurrences", "run_shift"):
+        if getattr(phase_model_args, flag) and phase_model_args.matcher != "assignment":
+            option = "--" + flag.replace("_", "-")
+            console.print(
+                f"[red]--- Error --- [/]\n[red]-> {option} needs --matcher assignment.[/]"
+            )
+            sys.exit(1)
 
     features = FEATURES
     if phase_model_args.features is not None:
@@ -200,11 +209,14 @@ def main(args: list[str] = sys.argv) -> None:
         print("matcher: position")
     elif phase_model_args.matcher == "assignment":
         matcher = AssignmentMatcher(
-            features=features, recurrences=phase_model_args.recurrences
+            features=features,
+            recurrences=phase_model_args.recurrences,
+            run_shift=phase_model_args.run_shift,
         )
         used = ", ".join(f"{name}={w:g}" for name, (_, w) in features.items())
         rec = ", recurrences" if phase_model_args.recurrences else ""
-        print(f"matcher: assignment{rec}, features: {used}")
+        shift = ", run shift" if phase_model_args.run_shift else ""
+        print(f"matcher: assignment{rec}{shift}, features: {used}")
     else:
         matcher = matchers[phase_model_args.matcher](features=features)
         used = ", ".join(f"{name}={w:g}" for name, (_, w) in features.items())
