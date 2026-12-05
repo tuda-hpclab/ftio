@@ -49,6 +49,7 @@ DESCRIPTOR_KINDS = {
     "period_ratio": "log",  # period / shortest period of the run
     "volume_per_period": "log",  # intensity x period, bytes per I/O burst
     "n_bursts": "log",  # duration / period
+    "request_size": "log",  # median bytes of one I/O call
 }
 
 # descriptors that change with the rank count. AssignmentMatcher follows their
@@ -60,11 +61,18 @@ RANK_DEPENDENT = {
     "duration",
     "period",
     "volume_per_period",
+    "request_size",  # constant in weak scaling, ~1/p in strong scaling (HACC)
 }
 
 # descriptors that are safe to match on before the period is modeled: bytes
 # only, no time and no order. All others are for ablations only (NOT_CLEAN).
-CLEAN = {"read_fraction", "relative_volume", "total_bytes", "bytes_per_rank"}
+CLEAN = {
+    "read_fraction",
+    "relative_volume",
+    "total_bytes",
+    "bytes_per_rank",
+    "request_size",
+}
 
 # duration = n_bursts x period for any number of bursts: a number that varies
 # with the rank count only adds noise, the period stays in it

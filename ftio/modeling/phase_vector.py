@@ -39,6 +39,9 @@ FTIO_ARGS = ["-e", "no", "-tr", "stft", "--pa-period-ratio", "1.5"]
 # (time, bandwidth); b[i] holds from t[i] until t[i+1]
 Signal = tuple[np.ndarray, np.ndarray]
 
+# (midpoint time, bytes) of every request (TMIO rank-level entry) of one signal
+Requests = tuple[np.ndarray, np.ndarray]
+
 # max period ratio between two visits of the same phase in one run (see
 # label_recurrences). Repeats measured on synthetic data agree within 1.02; 1.5
 # (the transition threshold) also links a phase measured at half its period.
@@ -62,6 +65,9 @@ class IOMode:
 
     read_bytes: float = 0.0
     write_bytes: float = 0.0
+    # median bytes of one request (one I/O call) in the phase, reads and writes
+    # together; nan if the trace has no rank-level data or the phase no request
+    request_size: float = np.nan
 
     @property
     def total_bytes(self) -> float:
@@ -177,6 +183,7 @@ class PhaseVector:
                     "write_bytes": self.io.write_bytes,
                     "total_bytes": self.io.total_bytes,
                     "read_fraction": self.io.read_fraction,
+                    "request_size": self.io.request_size,
                     "intensity": self.intensity,
                     "volume_per_period": self.volume_per_period,
                     "bytes_per_rank": self.bytes_per_rank,
@@ -197,12 +204,24 @@ def bytes_in(signal: Signal, start: float, end: float) -> float:
     return float(np.sum(b * (hi - lo)))  # steps outside the interval get width 0
 
 
+def request_size_in(
+    requests: dict[str, list[Requests]] | None, start: float, end: float
+) -> float:
+    """Median bytes of the requests with midpoint in [start, end), all modes; nan if none."""
+    if not requests:
+        return np.nan
+    sizes = [b[(t >= start) & (t < end)] for reqs in requests.values() for t, b in reqs]
+    sizes = np.concatenate(sizes) if sizes else np.array([])
+    return float(np.median(sizes)) if len(sizes) else np.nan
+
+
 def from_automaton(
     aut: PhaseAutomaton,
     t_start: float,
     t_end: float,
     signals: dict[str, list[Signal]] | None = None,
     run_id: str = "",
+    requests: dict[str, list[Requests]] | None = None,
 ) -> list[PhaseVector]:
     """One PhaseVector per automaton state, including the I/O of each phase.
 
@@ -223,6 +242,11 @@ def from_automaton(
             write_sync by default, so e.g. reads after the last write would
             otherwise fall outside).
         run_id: identifier of the run, e.g. the trace path.
+        requests: optional (midpoint time, bytes) of every request per I/O
+            mode, same keys as `signals`; when given with `signals`, every
+            vector gets IOMode.request_size: the median bytes of the requests
+            whose midpoint lies in its interval. A median, so a phase boundary
+            that comes late barely moves it, unlike the bytes per phase.
     """
     if signals is not None:
         times = [t for sigs in signals.values() for t, _ in sigs if len(t)]
@@ -246,6 +270,7 @@ def from_automaton(
                 write_bytes=sum(
                     bytes_in(sig, start, end) for sig in signals.get("write", [])
                 ),
+                request_size=request_size_in(requests, start, end),
             )
         vectors.append(
             PhaseVector(
@@ -375,12 +400,19 @@ def _prediction(trace: str, ftio_args: list[str] | None, mode: str | None = None
     signals = {
         mode: [(s["time"], s["bandwidth"]) for s in ss] for mode, ss in sims.items()
     }
+    requests = {
+        mode: [
+            (s.get("request_time", np.array([])), s.get("request_bytes", np.array([])))
+            for s in ss
+        ]
+        for mode, ss in sims.items()
+    }
     t, b = combine_signals(signals)
     total = sum(s["total_bytes"] for ss in sims.values() for s in ss)
     sim = {**first, "time": t, "bandwidth": b, "total_bytes": total}  # keeps ranks
     args = parse_args([*FTIO_ARGS, *(ftio_args or [])], "ftio")
     prediction, _ = core(sim, args)
-    return prediction, args, signals
+    return prediction, args, signals, requests
 
 
 def phase_vectors(
@@ -409,7 +441,7 @@ def phase_vectors(
     """
     from ftio.modeling.phase_automaton import windows_from_stft_prediction
 
-    prediction, args, signals = _prediction(trace, ftio_args, mode)
+    prediction, args, signals, requests = _prediction(trace, ftio_args, mode)
     windows = windows_from_stft_prediction(prediction) if prediction else []
     if not windows:
         raise ValueError(f"PhaseVector: no per-window STFT sequence for {trace}")
@@ -421,5 +453,10 @@ def phase_vectors(
             f"(need at least {aut.min_cycles} periods per STFT window)"
         )
     return from_automaton(
-        aut, prediction.t_start, prediction.t_end, signals, run_id=trace
+        aut,
+        prediction.t_start,
+        prediction.t_end,
+        signals,
+        run_id=trace,
+        requests=requests,
     )

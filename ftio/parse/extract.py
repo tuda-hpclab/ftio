@@ -54,9 +54,33 @@ def get_time_behavior(df) -> list[dict]:
             "ranks": _resolve_ranks(df[0], j),
             "rank_sequence": rank_sequence,
             "rank_sequence_time": rank_sequence_time,
+            **_rank_requests(df[2], j),
         }
         out.append(tmp)
     return out
+
+
+def _rank_requests(df2, file_index: int) -> dict[str, np.ndarray]:
+    """Midpoint time and bytes of every rank-level entry of one file.
+
+    A rank-level entry is one I/O phase of one rank in TMIO's terms (its
+    overlapping requests); in TMIO traces each holds exactly one request, so
+    its bytes are the request size. Bytes = b_rank_sum x (t_rank_e - t_rank_s),
+    b_rank_avr if the sum is missing (with --no_sum). Returns
+    {"request_time": ..., "request_bytes": ...}, both empty if the trace has
+    no rank level with times (e.g. Darshan) or the columns are missing.
+    """
+    empty = {"request_time": np.array([]), "request_bytes": np.array([])}
+    b_col = next((c for c in ("b_rank_sum", "b_rank_avr") if c in df2), None)
+    if b_col is None or "t_rank_s" not in df2 or "t_rank_e" not in df2:
+        return empty
+    mask = df2["file_index"].isin([file_index])
+    t_s = pd.to_numeric(df2["t_rank_s"][mask], errors="coerce").to_numpy(float)
+    t_e = pd.to_numeric(df2["t_rank_e"][mask], errors="coerce").to_numpy(float)
+    b = pd.to_numeric(df2[b_col][mask], errors="coerce").to_numpy(float)
+    nbytes = b * (t_e - t_s)
+    keep = np.isfinite(nbytes) & (nbytes > 0)  # compatibility mode sets times to 0
+    return {"request_time": ((t_s + t_e) / 2)[keep], "request_bytes": nbytes[keep]}
 
 
 def _rank_sequence(df2, file_index: int) -> tuple[np.ndarray, np.ndarray]:
