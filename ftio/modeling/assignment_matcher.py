@@ -15,15 +15,18 @@ With run_shift=True, a run whose phases cannot all be placed without a new
 family is compared again with its periods divided by one common factor (one
 factor for the whole run, e.g. strong scaling between distant rank counts:
 2 -> 32 ranks shrinks every period ~10x). The factor with the lowest total
-cost wins. It applies only to families with fewer than MIN_TREND_RANKS rank
-counts; the others follow their own period trend.
+cost wins. It applies only to families with fewer rank counts than their
+trend needs (min_trend_ranks); the others follow their own period trend.
 
 A family is compared through a reference built from all its members, per
 descriptor: shares that do not change with the rank count (e.g. read_fraction,
 or relative_volume, a share of the run) take the median, so one bad member
 does not move it; rank-dependent ones (e.g. bytes_per_rank, total_bytes)
 follow a robust power-law trend (Theil-Sen in log-log), evaluated at the new
-phase's rank count.
+phase's rank count. With trend="local", that power law goes through the 2
+rank counts nearest to the new phase only (local_trend_at), which follows
+strong scaling that flattens (a + b/p) and needs 2 rank counts instead of
+MIN_TREND_RANKS; run_shift then applies to families with fewer than 2.
 
 Author: Albani Alvarado Mauriello
 Copyright (c) 2024-2026 TU Darmstadt, Germany
@@ -83,6 +86,30 @@ def trend_at(points: list[tuple[int, float]], at: int) -> float:
     return float(np.exp(intercept + slope * np.log(at)))
 
 
+def local_trend_at(points: list[tuple[int, float]], at: int, k: int = 2) -> float:
+    """Power law through the k rank counts nearest to `at` (log distance), at `at`.
+
+    Unlike trend_at, only the closest scales count, so a curve that is not one
+    power law over all rank counts (e.g. strong scaling flattening as a + b/p)
+    is followed locally. Theil-Sen in log-log over all points at those rank
+    counts. There is no "flat within noise" check as in trend_at: with 2 rank
+    counts a small spurious slope is extrapolated as it is. Only positive
+    values are used; NaN if they cover fewer than 2 rank counts.
+    """
+    pts = [(r, y) for r, y in points if np.isfinite(y) and y > 0]
+    ranks = sorted({r for r, _ in pts}, key=lambda r: abs(np.log(r / at)))[:k]
+    if len(ranks) < 2:
+        return np.nan
+    sel = [(r, y) for r, y in pts if r in ranks]
+    slope, intercept, *_ = theilslopes(
+        np.log([y for _, y in sel]), np.log([r for r, _ in sel])
+    )
+    return float(np.exp(intercept + slope * np.log(at)))
+
+
+TRENDS = {"global": (trend_at, MIN_TREND_RANKS), "local": (local_trend_at, 2)}
+
+
 class AssignmentMatcher(PhaseMatcher):
     """Matches a run by a one-to-one assignment of its phases to known families."""
 
@@ -92,6 +119,7 @@ class AssignmentMatcher(PhaseMatcher):
         features: dict = FEATURES,
         recurrences: bool = False,
         run_shift: bool = False,
+        trend: str = "global",
     ):
         super().__init__(threshold)
         self.features = features
@@ -100,14 +128,20 @@ class AssignmentMatcher(PhaseMatcher):
         self.recurrences = recurrences
         # compare a run's periods after one common factor if needed (see module doc)
         self.run_shift = run_shift
+        # how rank-dependent descriptors are extrapolated: "global" (trend_at,
+        # one power law over all rank counts) or "local" (local_trend_at)
+        if trend not in TRENDS:
+            raise ValueError(f"unknown trend {trend!r}, known: {', '.join(TRENDS)}")
+        self.trend = trend
+        self._trend_fit, self.min_trend_ranks = TRENDS[trend]
 
     def _reference(self, fam: PhaseFamily, ranks: int) -> dict:
         """Descriptors the family is expected to have at `ranks`.
 
         Scale-invariant descriptors: median over all members. Rank-dependent
-        ones (RANK_DEPENDENT): Theil-Sen trend evaluated at `ranks`; with fewer
-        than MIN_TREND_RANKS rank counts, the member at the closest rank count,
-        as a median would mix values from different scales.
+        ones (RANK_DEPENDENT): Theil-Sen trend evaluated at `ranks` (see
+        trend); with fewer than min_trend_ranks rank counts, the member at the
+        closest rank count, as a median would mix values from different scales.
         """
         members = [(m.ranks, m.as_dict()) for m in fam.members]
         nearest = min(members, key=lambda m: abs(np.log(m[0] / ranks)))[1]
@@ -115,7 +149,7 @@ class AssignmentMatcher(PhaseMatcher):
         for name in self.features:
             points = [(r, d.get(name, np.nan)) for r, d in members]
             if name in RANK_DEPENDENT:
-                value = trend_at(points, ranks)
+                value = self._trend_fit(points, ranks)
                 ref[name] = value if np.isfinite(value) else nearest.get(name, np.nan)
             else:
                 ref[name] = median_of(points)
@@ -148,7 +182,7 @@ class AssignmentMatcher(PhaseMatcher):
 
     def _needs_shift(self, fid: int) -> bool:
         """A family without its own period trend yet."""
-        return len(self.families[fid].ranks) < MIN_TREND_RANKS
+        return len(self.families[fid].ranks) < self.min_trend_ranks
 
     def _shifted_costs(self, run, fids, refs, cost0: np.ndarray) -> np.ndarray:
         """The cost matrix under the common period factor with the lowest total cost.
