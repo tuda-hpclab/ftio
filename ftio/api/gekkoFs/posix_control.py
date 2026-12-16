@@ -23,11 +23,14 @@ import faulthandler
 import fcntl
 import math
 import mmap
+import multiprocessing as mp
 import os
+import queue
 import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import (
     ProcessPoolExecutor,
@@ -43,7 +46,29 @@ from ftio.api.gekkoFs.jit.logger import Logger
 
 TRIGGER_LOGGER = Logger(prefix="trigger", stream=sys.stdout).get()
 
-files_in_progress = FileQueue()
+# Copy workers get the parent's queue through _init_copy_worker instead.
+files_in_progress = FileQueue() if mp.parent_process() is None else None
+
+# Copy workers are spawned, not forked: this process runs several flush threads, and a
+# forked child inherits every lock one of them holds at that moment and waits on it
+# forever (BSC 49875507: executor shutdown lock in GC; 50067363: stdout lock in a log
+# call). A fork server cannot be used: forked trigger workers cannot reach it.
+_COPY_CONTEXT = mp.get_context("spawn")
+
+
+def _init_copy_worker(queue: FileQueue) -> None:
+    global files_in_progress
+    files_in_progress = queue
+
+
+def _copy_pool(num_workers: int) -> ProcessPoolExecutor:
+    return ProcessPoolExecutor(
+        max_workers=num_workers,
+        mp_context=_COPY_CONTEXT,
+        initializer=_init_copy_worker,
+        initargs=(files_in_progress,),
+    )
+
 
 # A daemon rank can be alive (os.kill(pid, 0) succeeds) yet unresponsive to every
 # RPC (Mercury NA_TIMEOUT on every destination) -- gkfs_daemon_is_alive() cannot see
@@ -119,6 +144,16 @@ def _update_inflight(registry: str, items: list[str], add: bool) -> None:
 # registry ("path<TAB>newest mtime" per line, next to the flush log) lets later
 # triggers and jit's final stage-out skip what is already on the target.
 COPIED_SUFFIX = ".copied"
+
+
+def keeps_ftio_copies(args: argparse.Namespace) -> bool:
+    """FTIO's flushes copy and keep the source: --defer_delete, or --async_delete,
+    whose background threads delete it later. Either way the copied registry is
+    what tells later triggers and jit's final stage-out the item is on the target.
+    """
+    return bool(getattr(args, "defer_delete", False)) or bool(
+        getattr(args, "async_delete", False)
+    )
 
 
 def copied_registry(flush_log: str) -> str:
@@ -291,7 +326,7 @@ def _keeps_source(args: argparse.Namespace, triggered_by: str) -> bool:
     """
     if triggered_by == "post_app":
         return bool(getattr(args, "keep_source", False))
-    return bool(getattr(args, "defer_delete", False)) and triggered_by == "ftio"
+    return keeps_ftio_copies(args) and triggered_by == "ftio"
 
 
 def stat_files(args: argparse.Namespace) -> dict[str, tuple[float, int]]:
@@ -322,7 +357,7 @@ def _drop_copied(
     """
     done = (
         read_copied(copied_registry(getattr(args, "flush_log", "") or ""))
-        if getattr(args, "defer_delete", False)
+        if keeps_ftio_copies(args)
         else {}
     )
     todo = [
@@ -367,11 +402,7 @@ def ready_by_size(args: argparse.Namespace, state: dict) -> list[str]:
     stats = {
         p: st for p, st in stat_files(args).items() if not regex or regex.fullmatch(p)
     }
-    copied = (
-        read_copied(copied_registry(flush_log))
-        if getattr(args, "defer_delete", False)
-        else {}
-    )
+    copied = read_copied(copied_registry(flush_log)) if keeps_ftio_copies(args) else {}
     inflight = set(read_inflight(inflight_registry(flush_log)))
     last = state.get("last", {})
     sizes = state.setdefault("sizes", {})
@@ -388,6 +419,37 @@ def ready_by_size(args: argparse.Namespace, state: dict) -> list[str]:
         constant = len(known) >= 2 and len(set(known)) == 1
         if constant and st[1] == known[0] and last.get(p) == st:
             ready.append(p)
+    state["last"] = stats
+    return ready
+
+
+def ready_when_stable(args: argparse.Namespace, state: dict) -> list[str]:
+    """Files whose time stamp and size did not change since the previous call.
+
+    GLASS_STRATEGY=on_close: the flush-on-close policy of checkpoint libraries
+    (VeloC, SCR) without their API. They copy a checkpoint once the app reports it
+    complete; here a file that stopped changing between two listings stands in for
+    that call. No FTIO trigger and no size learning, so it is the ablation baseline
+    for FTIO's timing.
+    """
+    flush_log = getattr(args, "flush_log", "") or ""
+    regex = re.compile(args.regex) if args.regex else None
+    stats = {
+        p: st for p, st in stat_files(args).items() if not regex or regex.fullmatch(p)
+    }
+    copied = read_copied(copied_registry(flush_log)) if keeps_ftio_copies(args) else {}
+    inflight = set(read_inflight(inflight_registry(flush_log)))
+    last = state.get("last", {})
+    sent = state.setdefault("sent", {})
+    ready = [
+        p
+        for p, st in stats.items()
+        if last.get(p) == st
+        and p not in inflight
+        and st[0] > max(copied.get(p, float("-inf")), sent.get(p, float("-inf")))
+    ]
+    for p in ready:
+        sent[p] = stats[p][0]
     state["last"] = stats
     return ready
 
@@ -574,7 +636,7 @@ def flush_using_cp(
     futures: dict = {}
     num_workers = args.parallel_move_threads
     registry = _registry_of(args, triggered_by)
-    executor = ProcessPoolExecutor(max_workers=num_workers)
+    executor = _copy_pool(num_workers)
     try:
         todo = []
         for idx, item in enumerate(items_to_submit):
@@ -622,6 +684,8 @@ def flush_using_cp(
                 chunk = [items_to_submit[i] for i in futures[future]]
                 try:
                     future.result()
+                    if triggered_by == "ftio" and getattr(args, "async_delete", False):
+                        queue_deletes(args, chunk)
                 except Exception as e:
                     failed += len(chunk)
                     TRIGGER_LOGGER.error(f"{', '.join(chunk)} had an error: {e}")
@@ -897,7 +961,7 @@ def move_batch(
 
 def _move_batch(args: argparse.Namespace, items: list[str], triggered_by: str) -> None:
     flush_log = getattr(args, "flush_log", "")
-    keep = bool(getattr(args, "defer_delete", False)) and triggered_by == "ftio"
+    keep = keeps_ftio_copies(args) and triggered_by == "ftio"
     copied = copied_registry(flush_log or "") if keep else ""
     done = read_copied(copied) if keep else {}
 
@@ -1039,7 +1103,7 @@ def _move_item(
 
     # Flush workers are processes, so with --defer_delete the record of what is
     # already on the target lives in the copied registry, not in memory.
-    keep = bool(getattr(args, "defer_delete", False)) and triggered_by == "ftio"
+    keep = keeps_ftio_copies(args) and triggered_by == "ftio"
     copied = copied_registry(getattr(args, "flush_log", "") or "") if keep else ""
     if keep and item_time <= read_copied(copied).get(item, float("-inf")):
         TRIGGER_LOGGER.info(f"Skipping {item}: already copied (kept) and unchanged since")
@@ -1345,6 +1409,77 @@ def copy_file_and_unlink(
         f"Done {item}: copy {copy_time:.3f} s, delete {delete_time:.3f} s"
     )
     _write_flush_log(flush_log, item, dst, triggered_by, copy_time, delete_time)
+
+
+# --async_delete: the flush workers only copy; these threads delete what was copied,
+# so a delete (as slow as the copy in GekkoFS: LAMMPS 124+1, copy 90 s, delete
+# 113 s) never holds a copy slot. They are daemon threads of the trigger process:
+# nothing waits for them when the app ends, since the burst buffer goes away with
+# the job and the copied registry keeps the final stage-out from copying again.
+_delete_queue: queue.Queue = queue.Queue()
+_delete_threads: list[threading.Thread] = []
+_delete_lock = threading.Lock()
+
+
+def queue_deletes(args: argparse.Namespace, items: list[str]) -> None:
+    """Queue copied items for deletion, starting the delete threads on first use."""
+    with _delete_lock:
+        if not _delete_threads:
+            n = max(1, int(os.getenv("GLASS_DELETE_THREADS", "2")))
+            for _ in range(n):
+                t = threading.Thread(target=_delete_loop, args=(args,), daemon=True)
+                t.start()
+                _delete_threads.append(t)
+    _delete_queue.put(list(items))
+
+
+def _delete_loop(args: argparse.Namespace) -> None:
+    while True:
+        items = _delete_queue.get()
+        try:
+            delete_copied(args, items)
+        except Exception as e:
+            TRIGGER_LOGGER.error(f"Async delete of {items} failed: {e}")
+        finally:
+            _delete_queue.task_done()
+
+
+def delete_copied(args: argparse.Namespace, items: list[str]) -> None:
+    """Delete the files of `items` that are unchanged since FTIO copied them.
+
+    The app may rewrite a name after its copy (restart files alternate names); a
+    file whose time stamp is newer than the copied registry's is left alone.
+    """
+    flush_log = getattr(args, "flush_log", "") or ""
+    copied = read_copied(copied_registry(flush_log))
+    items = [i for i in items if i in copied]
+    if not items:
+        return
+    start = time.time()
+    out = preloaded_call(args, f"find {' '.join(items)} -type f -printf '%T@ %C@ %p\\n'")
+    newest: dict[str, float] = {}
+    files: dict[str, list[str]] = {}
+    for line in out.splitlines():
+        parts = line.split(" ", 2)
+        if len(parts) != 3:
+            continue
+        path = parts[2]
+        item = next((i for i in items if path == i or path.startswith(f"{i}/")), None)
+        if item is None:
+            continue
+        stamp = max(float(parts[0]), float(parts[1]))
+        newest[item] = max(newest.get(item, float("-inf")), stamp)
+        files.setdefault(item, []).append(path)
+    todo = [f for i in files if newest[i] <= copied[i] for f in files[i]]
+    changed = [i for i in files if newest[i] > copied[i]]
+    if changed:
+        TRIGGER_LOGGER.info(f"Not deleting {changed}: changed since their copy")
+    if todo:
+        preloaded_call(args, f"rm -f {' '.join(todo)}")
+    TRIGGER_LOGGER.info(
+        f"Async delete: {len(todo)} file(s) of {len(files) - len(changed)} item(s) "
+        f"in {time.time() - start:.3f} s"
+    )
 
 
 def delete_items(args: argparse.Namespace, items: list[str]) -> None:
@@ -1699,9 +1834,9 @@ def jit_move(settings: JitSettings, exclude: list[str] | None = None) -> None:
     parser.add_argument(
         "--strategy",
         type=str,
-        choices=["flush", "job_end", "buffer_size"],
+        choices=["flush", "job_end", "buffer_size", "on_close"],
         default="flush",
-        help="Flushing strategy: 'flush' (immediate), 'job_end' (wait until job finishes), or 'buffer_size' (flush after reaching given size).",
+        help="Flushing strategy: 'flush' (immediate), 'job_end' (wait until job finishes), 'buffer_size' (flush after reaching given size), or 'on_close' (copy each file once it stops changing, no FTIO trigger).",
     )
     parser.add_argument(
         "--job_time",

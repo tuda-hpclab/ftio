@@ -578,6 +578,8 @@ def start_ftio(settings: JitSettings) -> None:
 
             if settings.defer_delete:
                 ftio_data_staget_args += "--defer_delete "
+            if settings.async_delete:
+                ftio_data_staget_args += "--async_delete "
 
             if settings.flush_batch > 0:
                 ftio_data_staget_args += f"--flush_batch {settings.flush_batch} "
@@ -1023,19 +1025,23 @@ def _stage_out_alongside_ftio(settings: JitSettings) -> None:
     jit_move(settings, exclude=in_flight + _kept_copies(settings))
     waiter.join()
     if in_flight:
-        # FTIO's last copies are done now; with --defer_delete they are kept in
-        # the mount, so read the copied registry again before the second pass.
+        # FTIO's last copies are done now; with --defer_delete (or deletes still
+        # queued by --async_delete) they are in the mount, so read the copied
+        # registry again before the second pass.
         jit_move(settings, exclude=_kept_copies(settings) or None)
 
 
 def _kept_copies(settings: JitSettings) -> list[str]:
-    """Items FTIO already copied and kept in the mount (--defer_delete only).
+    """Items FTIO already copied (--defer_delete or --async_delete).
 
     Excluding them keeps the final stage-out from copying them a second time.
     It assumes the app does not rewrite an item after FTIO copied it: the item
     was older than the flush mtime threshold when it was copied.
     """
-    if not getattr(settings, "defer_delete", False):
+    if not (
+        getattr(settings, "defer_delete", False)
+        or getattr(settings, "async_delete", False)
+    ):
         return []
     return list(read_copied(copied_registry(settings.flush_log)))
 

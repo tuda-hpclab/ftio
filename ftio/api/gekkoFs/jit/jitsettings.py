@@ -39,7 +39,7 @@ class JitSettings:
         # isolates the cost of the metrics messages from the cost of the flushes
         self.strategy = os.getenv(
             "GLASS_STRATEGY", "flush"
-        )  # flush, job_end, buffer_size
+        )  # flush, job_end, buffer_size, on_close (no FTIO trigger: copy when stable)
         self.job_time = 0  # time in seconds required for strategy "job_end"
         self.buffer_size = 0  # Size in bytes required for strategy "buffer_size"
         self.flush_call = "cp"  # decide if compress (tar) or copy (cp)
@@ -85,6 +85,7 @@ class JitSettings:
         self.ignore_mtime = False
         self.parallel_move_threads = 32  # Can be slower if many files are moved
         self.defer_delete = False  # --defer_delete: FTIO copies, keeps the source
+        self.async_delete = False  # --async_delete: FTIO copies, threads delete later
         # STAGE_OUT_KEEP=1: the final stage-out copies only, no delete (the burst
         # buffer goes away with the job). STAGE_OUT_ALL_NODES=1: every app node
         # copies a share of the files, STAGE_OUT_TASKS_PER_NODE tasks per node.
@@ -731,6 +732,12 @@ class JitSettings:
                     ckptdir,
                 )
             else:
+                # SKIP_LAST_CKPT=1: end the run one step before the next restart
+                # step. With tail 8 and every 8 (the default) LAMMPS writes a
+                # checkpoint at the very last step, which no flush can hide; a
+                # finished app does not need it. tail = every - 1 drops only it.
+                every = int(os.getenv("LAMMPS_EVERY", "8"))
+                tail = every - 1 if os.getenv("SKIP_LAST_CKPT", "0") == "1" else 8
                 self.app_flags = self.resolve_app_flags(
                     f"-in {self.run_dir}/in.ckpt -v ckptdir {ckptdir} "
                     f"-v x {n} -v y {n} -v z {n} "
@@ -750,9 +757,9 @@ class JitSettings:
                     # 'every' (in.ckpt). Defaults to 'every'; a long 'every'
                     # (120, job 48138435) needs a short nb or atoms move too far
                     # between rebuilds ("ERROR: Lost atoms").
-                    f"-v every {os.getenv('LAMMPS_EVERY', '8')} "
-                    f"-v nb {os.getenv('LAMMPS_NB', os.getenv('LAMMPS_EVERY', '8'))} "
-                    f"-v phases {os.getenv('LAMMPS_PHASES', '60')} -v tail 8",
+                    f"-v every {every} "
+                    f"-v nb {os.getenv('LAMMPS_NB', str(every))} "
+                    f"-v phases {os.getenv('LAMMPS_PHASES', '60')} -v tail {tail}",
                     ckptdir,
                 )
         #  ├─ DLIO

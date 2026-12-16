@@ -278,6 +278,12 @@ def parse_options(settings: JitSettings, args: list[str]) -> None:
         "daemons while the app writes; the final stage-out skips what is already copied",
     )
     parser.add_argument(
+        "--async_delete",
+        action="store_true",
+        help="FTIO's flushes copy and background threads delete the source, so a delete "
+        "never holds a copy slot; the final stage-out skips what is already copied",
+    )
+    parser.add_argument(
         "--parallel_move_threads",
         type=int,
         default=0,
@@ -421,6 +427,8 @@ def parse_options(settings: JitSettings, args: list[str]) -> None:
         settings.parallel_move_threads = parsed_args.parallel_move_threads
     if parsed_args.defer_delete:
         settings.defer_delete = True
+    if parsed_args.async_delete:
+        settings.async_delete = True
     if parsed_args.exclude_all:
         settings.exclude_all = True
     if parsed_args.dry_run:

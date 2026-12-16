@@ -25,7 +25,12 @@ import numpy as np
 
 from ftio.api.gekkoFs.gekko_helper import preloaded_call
 from ftio.api.gekkoFs.jit.logger import Logger
-from ftio.api.gekkoFs.posix_control import flush_using_cp, move_files_os, ready_by_size
+from ftio.api.gekkoFs.posix_control import (
+    flush_using_cp,
+    move_files_os,
+    ready_by_size,
+    ready_when_stable,
+)
 from ftio.freq.helper import MyConsole
 from ftio.parse.args import parse_args
 
@@ -140,6 +145,9 @@ def trigger_flush(sync_trigger: Queue, args: argparse.Namespace) -> None:
             # a thread: flush_using_cp starts a process pool, which a daemon process cannot
             Thread(target=eager_size_loop, args=(args,), daemon=True).start()
         strategy_avoid_interference(sync_trigger, args)
+    elif "on_close" in args.strategy:
+        # no FTIO trigger: copy each file once it stopped changing (ablation)
+        eager_size_loop(args, ready_when_stable)
     elif "job_end" in args.strategy or "buffer_size" in args.strategy:
         pass
     else:
@@ -153,9 +161,10 @@ def _flush_ready(args: argparse.Namespace, items: list[str]) -> None:
         TRIGGER_LOGGER.error(f"size-ready flush failed: {e}")
 
 
-def eager_size_loop(args: argparse.Namespace) -> None:
+def eager_size_loop(args: argparse.Namespace, ready_fn=ready_by_size) -> None:
     """Copy each checkpoint as soon as it has its kind's constant size and stopped
     changing, next to FTIO's timed triggers (see posix_control.ready_by_size).
+    With ready_fn=ready_when_stable it copies every file once it stopped changing.
 
     Lists the mount every --eager_poll seconds while the app runs.
     """
@@ -165,12 +174,16 @@ def eager_size_loop(args: argparse.Namespace) -> None:
     args = argparse.Namespace(**vars(args))
     # as move_files_os: copies go through the syscall client, not the libc one
     args.ld_preload = (args.ld_preload or "").replace("libc_", "")
+    if ready_fn is ready_when_stable:
+        # the stable listing already shows the file closed; move_item's 5 s age rule
+        # would drop it (LAMMPS writes every ~2 s, BSC 49555340 skipped all 120)
+        args.ignore_mtime = True
     with ThreadPoolExecutor(max_workers=2) as executor:
         while True:
             start = time.time()
             if not flag or os.path.isfile(flag):
                 try:
-                    ready = ready_by_size(args, state)
+                    ready = ready_fn(args, state)
                 except Exception as e:
                     TRIGGER_LOGGER.error(f"size-ready listing failed: {e}")
                     ready = []
@@ -475,6 +488,14 @@ def parse_args_data_stager(
         default=False,
     )
     parser.add_argument(
+        "--async_delete",
+        dest="async_delete",
+        action="store_true",
+        help="FTIO's flushes copy; background threads delete the source afterwards, "
+        "and nothing waits for them when the app ends",
+        default=False,
+    )
+    parser.add_argument(
         "--parallel_move_threads",
         dest="parallel_move_threads",
         type=int,
@@ -551,9 +572,9 @@ def parse_args_data_stager(
     parser.add_argument(
         "--strategy",
         type=str,
-        choices=["flush", "job_end", "buffer_size"],
+        choices=["flush", "job_end", "buffer_size", "on_close"],
         default="flush",
-        help="Flushing strategy: 'flush' (immediate), 'job_end' (wait until job finishes), or 'buffer_size' (flush after reaching given size).",
+        help="Flushing strategy: 'flush' (immediate), 'job_end' (wait until job finishes), 'buffer_size' (flush after reaching given size), or 'on_close' (copy each file once it stops changing, no FTIO trigger).",
     )
     parser.add_argument(
         "--job_time",

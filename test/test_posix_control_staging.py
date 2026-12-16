@@ -564,7 +564,7 @@ def test_post_app_flush_waits_out_a_slow_item_instead_of_timing_out(monkeypatch)
     # a wedged daemon. Applying it to post_app too made the final, must-complete
     # stage-out give up early and silently report a fast time with checkpoints
     # still missing (caught on WRF 9N: 209/512 files "STAGE-OUT INCOMPLETE").
-    monkeypatch.setattr(posix_control, "ProcessPoolExecutor", ThreadPoolExecutor)
+    monkeypatch.setattr(posix_control, "_copy_pool", ThreadPoolExecutor)
     monkeypatch.setattr(posix_control, "STAGE_OUT_FLUSH_TIMEOUT", 0.05)
     monkeypatch.setattr(posix_control, "_daemon_degraded", False)
     monkeypatch.setattr(posix_control, "_consecutive_full_failures", 0)
@@ -585,7 +585,7 @@ def test_post_app_flush_waits_out_a_slow_item_instead_of_timing_out(monkeypatch)
 
 
 def test_live_flush_gives_up_on_a_slow_item_instead_of_hanging(monkeypatch):
-    monkeypatch.setattr(posix_control, "ProcessPoolExecutor", ThreadPoolExecutor)
+    monkeypatch.setattr(posix_control, "_copy_pool", ThreadPoolExecutor)
     monkeypatch.setattr(posix_control, "STAGE_OUT_FLUSH_TIMEOUT", 0.05)
     monkeypatch.setattr(posix_control, "_daemon_degraded", False)
     monkeypatch.setattr(posix_control, "_consecutive_full_failures", 0)
@@ -942,3 +942,91 @@ def test_ftio_trigger_leaves_out_files_already_copied(tmp_path, monkeypatch):
     # changed since its copy: copied again
     stats["/m/a"] = (7.0, 1)
     assert posix_control._drop_copied(args, ["/m/a", "/m/b"], stats) == ["/m/a", "/m/b"]
+
+
+# ── --async_delete: copy during the run, delete in the background ──
+
+
+def test_async_delete_copies_keeps_the_source_and_records_it(tmp_path, monkeypatch):
+    monkeypatch.setattr(posix_control.files_in_progress, "_flushed", {})
+    _shell(monkeypatch)
+    args = _batch_args(tmp_path, async_delete=True, keep_source=False)
+    files = [tmp_path / "mnt" / f"cfg.{i}" for i in range(2)]
+    for f in files:
+        f.write_text("x" * 10)
+    posix_control.move_batch(args, [str(f) for f in files])
+    assert all(
+        f.exists() for f in files
+    ), "the copy step leaves the delete to the threads"
+    assert all((tmp_path / "out" / f.name).exists() for f in files)
+    copied = posix_control.read_copied(posix_control.copied_registry(args.flush_log))
+    assert set(copied) == {str(f) for f in files}
+
+
+def test_async_delete_removes_only_files_unchanged_since_their_copy(
+    tmp_path, monkeypatch
+):
+    _shell(monkeypatch)
+    args = _batch_args(tmp_path, async_delete=True)
+    registry = posix_control.copied_registry(args.flush_log)
+    same, rewritten, unknown = (tmp_path / "mnt" / n for n in ("cfg.0", "cfg.1", "cfg.2"))
+    for f in (same, rewritten, unknown):
+        f.write_text("x")
+    now = time.time()
+    # stamps as the copy step records them: newest of mtime and ctime at copy time
+    posix_control._record_copied(registry, str(same), now + 5)
+    posix_control._record_copied(registry, str(rewritten), now - 30)
+    posix_control.queue_deletes(args, [str(same), str(rewritten), str(unknown)])
+    posix_control._delete_queue.join()
+    assert not same.exists()
+    assert rewritten.exists(), "rewritten after its copy: not on the target yet"
+    assert unknown.exists(), "never copied: not FTIO's to delete"
+
+
+def test_final_stage_out_skips_items_copied_with_async_delete(tmp_path):
+    from ftio.api.gekkoFs.jit.setup_core import _kept_copies
+
+    flush_log = str(tmp_path / "flush.log")
+    posix_control._record_copied(posix_control.copied_registry(flush_log), "/m/a", 1.0)
+    settings = Namespace(flush_log=flush_log, defer_delete=False, async_delete=True)
+    assert _kept_copies(settings) == ["/m/a"]
+
+
+# ── GLASS_STRATEGY=on_close: copy a file once it stopped changing, no FTIO ──
+
+
+def test_ready_when_stable_copies_a_file_once_it_stopped_changing(tmp_path, monkeypatch):
+    listings = iter(
+        [
+            {"/m/cfg.0": (1.0, 50)},
+            {"/m/cfg.0": (2.0, 100)},  # still growing
+            {"/m/cfg.0": (2.0, 100), "/m/cfg.1": (3.0, 10)},  # cfg.0 stable
+            {"/m/cfg.0": (2.0, 100), "/m/cfg.1": (3.0, 10)},  # cfg.0 already sent
+            {"/m/cfg.0": (4.0, 100), "/m/cfg.1": (3.0, 10)},  # cfg.0 rewritten
+            {"/m/cfg.0": (4.0, 100), "/m/cfg.1": (3.0, 10)},
+        ]
+    )
+    monkeypatch.setattr(posix_control, "stat_files", lambda a: next(listings))
+    args = Namespace(regex="", flush_log=str(tmp_path / "flush.log"), defer_delete=False)
+    state = {}
+    got = [posix_control.ready_when_stable(args, state) for _ in range(6)]
+    assert got == [[], [], ["/m/cfg.0"], ["/m/cfg.1"], [], ["/m/cfg.0"]]
+
+
+def test_ready_when_stable_skips_files_already_copied(tmp_path, monkeypatch):
+    flush_log = str(tmp_path / "flush.log")
+    posix_control._record_copied(posix_control.copied_registry(flush_log), "/m/a", 5.0)
+    monkeypatch.setattr(posix_control, "stat_files", lambda a: {"/m/a": (5.0, 1)})
+    args = Namespace(regex="", flush_log=flush_log, defer_delete=True)
+    state = {}
+    assert posix_control.ready_when_stable(args, state) == []
+    assert posix_control.ready_when_stable(args, state) == []
+
+
+def test_copy_worker_does_not_inherit_locks_held_by_other_threads():
+    # a forked copy worker blocked on a lock another flush thread held (BSC 50067363)
+    module = "__import__('ftio.api.gekkoFs.posix_control', fromlist=['_'])"
+    probe = f"({module}._delete_lock.acquire(timeout=5), "
+    probe += f"type({module}.files_in_progress).__name__)"
+    with posix_control._delete_lock, posix_control._copy_pool(1) as pool:
+        assert pool.submit(eval, probe).result(timeout=60) == (True, "FileQueue")
