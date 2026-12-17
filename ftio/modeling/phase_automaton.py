@@ -278,10 +278,17 @@ class PhaseAutomaton:
         # Requiring two full cycles in the window costs one extra period before
         # modelling starts, and in exchange the automaton never learns a phase that
         # does not exist. Set min_cycles <= 1 to disable.
+        #
+        # The cycle count is rounded so float noise in the window edges does not
+        # drop a window that holds exactly min_cycles (STFT bin k is k cycles).
+        # Only the period of such a window is untrusted; its rank count still
+        # goes through the rank check below.
+        few_cycles = False
         if self.min_cycles > 1:
             window = prediction.t_end - prediction.t_start
-            if window > 0 and window * freq < self.min_cycles:
-                return False
+            few_cycles = window > 0 and round(window * freq, 6) < self.min_cycles
+        if few_cycles and self._current_state is None:
+            return False
 
         ranks = max(0, int(prediction.ranks))
         cause: str | None = None
@@ -308,6 +315,19 @@ class PhaseAutomaton:
             cause, rank_boundary, carryover, rank_differs = self._rank_check_confirm(
                 prediction, ranks, rank_differs
             )
+
+        if few_cycles and cause is None:
+            return False
+
+        # A state opened from a few-cycle window has no trusted period yet;
+        # the first window with enough cycles provides it.
+        if (
+            not few_cycles
+            and self._current_state is not None
+            and self._current_state.dominant_freq <= 0
+        ):
+            self._current_state.dominant_freq = freq
+            self._current_state.confidence = conf
 
         # --- Period-ratio check -------------------------------------
         if (
@@ -355,13 +375,45 @@ class PhaseAutomaton:
         # --- Fire transition ----------------------------------------
         if cause is not None:
             old = self._current_state
-            if carryover:
-                del old.predictions[-len(carryover) :]
             boundary_time = (
                 rank_boundary if rank_boundary is not None else prediction.t_end
             )
+            # A rank boundary (a window start) can lie before the current state's
+            # entry. Overlapping windows: a resize changes the period first
+            # (boundary at a window end) and the majority rank count one window
+            # later (boundary at that window's start, i.e. earlier). If the last
+            # transition was such a period change and fired that recently, both
+            # are the same change, so the state already opened takes the new rank
+            # count instead of a second state that would end before it starts.
+            # Otherwise (e.g. online, where the window often starts at 0, or two
+            # resizes in a row) the boundary falls back to this window's
+            # end, like every other cause, so time never runs backwards.
+            if cause == "rank_change" and boundary_time <= old.entry_time:
+                last = self.transitions[-1] if self.transitions else None
+                same_change = (
+                    last is not None
+                    and last.cause != "rank_change"
+                    and self._pred_index - last.prediction_index
+                    <= self.rank_confirm_windows
+                )
+                if same_change:
+                    old.ranks = ranks
+                    self.transitions[-1].cause = "rank_change"
+                    self._pending_rank = None
+                    self._pending_rank_count = 0
+                    self._pending_predictions = []
+                    if not few_cycles:
+                        old.predictions.append(prediction)
+                    return False
+                boundary_time = prediction.t_end
+
+            # Pending windows with too few cycles were never added to `old`.
+            carryover = [p for p in carryover if any(p is q for q in old.predictions)]
+            if carryover:
+                del old.predictions[-len(carryover) :]
             old.exit_time = boundary_time
-            self._current_state = self._open_state(freq, conf, boundary_time, ranks)
+            new_freq = 0.0 if few_cycles else freq
+            self._current_state = self._open_state(new_freq, conf, boundary_time, ranks)
             self._current_state.predictions.extend(carryover)
             self.transitions.append(
                 Transition(
@@ -370,15 +422,16 @@ class PhaseAutomaton:
                     timestamp=boundary_time,
                     prediction_index=self._pred_index,
                     old_freq=old.dominant_freq,
-                    new_freq=freq,
+                    new_freq=new_freq,
                     cause=cause,
                 )
             )
             # This prediction is the evidence that triggered/confirmed the
             # transition -- it already reflects the new regime (that's why
             # it fired), so it belongs to the state just opened, not the one
-            # just closed.
-            self._current_state.predictions.append(prediction)
+            # just closed. A few-cycle window only contributes its rank count.
+            if not few_cycles:
+                self._current_state.predictions.append(prediction)
 
             if cause == "rank_change":
                 if self.rank_change_strategy == "retract":
