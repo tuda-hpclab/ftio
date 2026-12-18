@@ -345,9 +345,37 @@ Full documentation:
             help=(
                 "Window length in samples or seconds (e.g. '20s'). Default: 0 (auto). "
                 "For -tr stft: auto sets the window to 4x the dominant period found by "
-                "a preliminary DFT. "
+                "a preliminary DFT; 'rule' sets it to just over 2x the longest period "
+                "found in any window, so every phase holds two cycles (for traces "
+                "with several phases). "
                 "For -tr astft: auto determines the window via the cm5 concentration "
                 "measure; a non-zero value overrides that automatic selection."
+            ),
+        )
+        group.add_argument(
+            "--stft_step",
+            "--stft-step",
+            dest="stft_step",
+            type=float,
+            default=0.9,
+            metavar="FRACTION",
+            help=(
+                "For -tr stft: distance between window starts as a fraction of the "
+                "window (default: 0.9). Smaller values give a finer time grid and "
+                "earlier phase boundaries, at the cost of more, correlated windows."
+            ),
+        )
+        group.add_argument(
+            "--stft_peak",
+            "--stft-peak",
+            dest="stft_peak",
+            choices=["max", "harmonic_acf"],
+            default="max",
+            help=(
+                "For -tr stft: how each window's period is picked. 'max' (default): "
+                "the tallest outlier bin. 'harmonic_acf': the autocorrelation picks "
+                "between that bin and its subharmonics, so a harmonic of narrow "
+                "bursts is not reported as the period."
             ),
         )
         group.add_argument(
@@ -725,6 +753,19 @@ Full documentation:
                 "Fire a phase transition when max(T_new/T_cur, T_cur/T_new) > RATIO. "
                 "Recommended value: 1.5 (50%% period change). No warm-up needed. "
                 "Can be combined with --pa-method."
+            ),
+        )
+        group.add_argument(
+            "--pa-volume-ratio",
+            "--pa_volume_ratio",
+            dest="pa_volume_ratio",
+            type=float,
+            default=None,
+            metavar="RATIO",
+            help=(
+                "Fire a phase transition when the bytes moved per I/O cycle change "
+                "by more than RATIO against the current state (e.g. 2). Separates "
+                "phases with a similar period but different volume. Off by default."
             ),
         )
         group.add_argument(

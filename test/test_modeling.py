@@ -935,3 +935,52 @@ class TestRedisAutomatonLibrary:
         monkeypatch.setattr(mod.importlib.util, "find_spec", lambda name: None)
         with pytest.raises(ImportError, match="redis"):
             mod.RedisAutomatonLibrary()
+
+
+def _win(period: float, t_start: float, ranks: int = 2, nbytes: int = 0):
+    p = _stft_window(period, t_start, ranks)
+    p.total_bytes = nbytes
+    return p
+
+
+def test_centre_boundary_places_a_period_change_mid_window():
+    aut = PhaseAutomaton(method=None, period_ratio_threshold=1.5, boundary="centre")
+    for t0, period in [(0, 10), (90, 20), (180, 20)]:
+        aut.step(_win(period, t0))
+    assert aut.transitions[0].timestamp == 140.0  # centre of window 90-190
+
+
+def test_centre_boundary_still_merges_period_then_rank_change():
+    aut = PhaseAutomaton(method=None, period_ratio_threshold=1.5, boundary="centre")
+    for t0, period, ranks in [(0, 10, 64), (90, 20, 64), (180, 20, 128), (270, 20, 128)]:
+        aut.step(_win(period, t0, ranks))
+    assert len(aut.states) == 2
+    assert aut.transitions[0].cause == "rank_change"
+    assert aut.states[1].ranks == 128
+
+
+def test_volume_trigger_separates_phases_with_the_same_period():
+    # Same 10 s period, 4x the bytes per cycle from 300 s; the window at 270 s
+    # straddles both phases and must not open a third state.
+    vols = [100, 100, 100, 250, 400, 400, 400]
+    aut = PhaseAutomaton(method=None, volume_ratio_threshold=2.0)
+    for i, v in enumerate(vols):
+        aut.step(_win(10, 90.0 * i, nbytes=v * 10))  # 10 cycles per window
+    assert len(aut.states) == 2
+    assert aut.transitions[0].cause == "volume"
+
+
+def test_volume_trigger_off_by_default():
+    aut = PhaseAutomaton(method=None)
+    for i, v in enumerate([100, 100, 400, 400]):
+        aut.step(_win(10, 90.0 * i, nbytes=v * 10))
+    assert len(aut.states) == 1
+
+
+def test_period_ratio_transition_does_not_leave_the_detector_to_fire_again():
+    # ksigma still held the old phase after a period-ratio transition and
+    # opened a duplicate state with the same period on the next window.
+    aut = PhaseAutomaton(method="ksigma", period_ratio_threshold=1.5)
+    for i in range(16):
+        aut.step(_win(10 if i < 8 else 20, 90.0 * i))
+    assert len(aut.states) == 2

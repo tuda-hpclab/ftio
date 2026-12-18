@@ -81,6 +81,8 @@ class PhaseState:
     ranks: int = 0
     exit_time: float = np.nan
     predictions: list[Prediction] = field(default_factory=list)
+    volume_per_cycle: float = np.nan  # mean bytes per I/O cycle of its windows
+    volume_samples: int = 0
 
     @property
     def period(self) -> float:
@@ -117,7 +119,7 @@ class Transition:
     prediction_index: int
     old_freq: float
     new_freq: float
-    cause: str = "frequency"  # "frequency" | "rank_change" | "period_ratio"
+    cause: str = "frequency"  # "frequency" | "rank_change" | "period_ratio" | "volume"
 
     def __repr__(self) -> str:
         return (
@@ -155,6 +157,12 @@ class PhaseAutomaton:
           Simpler and more interpretable than statistical detectors; no
           warm-up samples needed.
 
+      volume_ratio_threshold : float | None  (default None)
+          Fire when the bytes moved per I/O cycle differ from the current
+          state's mean by more than this factor, in either direction. Separates
+          phases with a similar period but different volume. Needs
+          Prediction.total_bytes to cover the prediction's own window.
+
       method : str | None  (default "cusum")
           Statistical change detector: 'cusum', 'ph', 'adwin', or 'ksigma'.
           Set to None to disable statistical detection entirely and rely
@@ -168,6 +176,14 @@ class PhaseAutomaton:
           t_start/t_end span the whole observed run, as they do in the online
           predictor.  Left off by default because a caller may hand in
           Predictions whose window is a short slice rather than the full span.
+
+      boundary : str  (default "edge")
+          Where a transition is placed in the window that triggered it.
+          "edge": period and volume changes at the window end, rank changes at
+          the window start. "centre": every cause at the window centre, the
+          best single estimate for fixed-size offline STFT windows. Online the
+          window often spans the whole run, so its centre lies far in the past;
+          keep "edge" there.
 
     Usage (online):
         aut = PhaseAutomaton(method="cusum", rank_changes_trigger=True)
@@ -189,6 +205,8 @@ class PhaseAutomaton:
         rank_change_strategy: str = "retract",
         period_ratio_threshold: float | None = None,
         min_cycles: float = 1.0,
+        boundary: str = "edge",
+        volume_ratio_threshold: float | None = None,
     ):
         if method is not None and method not in ("cusum", "ph", "adwin", "ksigma"):
             raise ValueError(
@@ -198,6 +216,10 @@ class PhaseAutomaton:
             raise ValueError(
                 f"rank_change_strategy must be 'retract' or 'confirm', got {rank_change_strategy!r}"
             )
+        if boundary not in ("edge", "centre"):
+            raise ValueError(f"boundary must be 'edge' or 'centre', got {boundary!r}")
+        self.boundary = boundary
+        self.volume_ratio_threshold = volume_ratio_threshold
         self.method = method
         self.rank_changes_trigger = rank_changes_trigger
         self.rank_confirm_windows = max(1, int(rank_confirm_windows))
@@ -244,6 +266,7 @@ class PhaseAutomaton:
             rank_change_strategy=getattr(args, "pa_rank_strategy", "retract"),
             period_ratio_threshold=getattr(args, "pa_period_ratio", None),
             min_cycles=getattr(args, "pa_min_cycles", 2.0),
+            volume_ratio_threshold=getattr(args, "pa_volume_ratio", None),
         )
 
     # ------------------------------------------------------------------
@@ -294,7 +317,7 @@ class PhaseAutomaton:
         cause: str | None = None
         # Only a rank-change cause overrides the boundary time (both
         # strategies can place it earlier than this window's own end); every
-        # other cause keeps using prediction.t_end, as before. `carryover`
+        # other cause uses the window end (or centre, see `boundary`). `carryover`
         # (confirm strategy only) lists earlier windows to move to the new
         # state -- see _rank_check_confirm.
         rank_boundary: float | None = None
@@ -341,6 +364,18 @@ class PhaseAutomaton:
                 if ratio > self.period_ratio_threshold:
                     cause = "period_ratio"
 
+        # --- Volume-per-cycle check ---------------------------------
+        volume = _volume_per_cycle(prediction, freq)
+        if (
+            cause is None
+            and self.volume_ratio_threshold is not None
+            and self._current_state is not None
+        ):
+            ref = self._current_state.volume_per_cycle
+            ratio = max(volume / ref, ref / volume) if volume > 0 and ref > 0 else 0
+            if ratio > self.volume_ratio_threshold:
+                cause = "volume"
+
         # --- Statistical detector -----------------------------------
         if cause is None and self.method is not None:
             detected, self._detector_state = self._detect(freq, prediction.t_end)
@@ -360,7 +395,7 @@ class PhaseAutomaton:
             and rank_differs
         ):
             cause = "rank_change"
-            rank_boundary = prediction.t_end
+            rank_boundary = self._end(prediction)
             carryover = []
             self._pending_rank = None
             self._pending_rank_count = 0
@@ -376,19 +411,16 @@ class PhaseAutomaton:
         if cause is not None:
             old = self._current_state
             boundary_time = (
-                rank_boundary if rank_boundary is not None else prediction.t_end
+                rank_boundary if rank_boundary is not None else self._end(prediction)
             )
-            # A rank boundary (a window start) can lie before the current state's
-            # entry. Overlapping windows: a resize changes the period first
-            # (boundary at a window end) and the majority rank count one window
-            # later (boundary at that window's start, i.e. earlier). If the last
-            # transition was such a period change and fired that recently, both
-            # are the same change, so the state already opened takes the new rank
-            # count instead of a second state that would end before it starts.
-            # Otherwise (e.g. online, where the window often starts at 0, or two
-            # resizes in a row) the boundary falls back to this window's
-            # end, like every other cause, so time never runs backwards.
-            if cause == "rank_change" and boundary_time <= old.entry_time:
+            # A resize changes the period first and the majority rank count of
+            # the windows a little later (with "edge" boundaries the rank one
+            # even lies earlier: a window start before the previous window's
+            # end). If the last transition was such a non-rank change and fired
+            # within the confirmation window, both are the same change: the
+            # state already opened takes the new rank count instead of a second
+            # state, which would be empty or end before it starts.
+            if cause == "rank_change":
                 last = self.transitions[-1] if self.transitions else None
                 same_change = (
                     last is not None
@@ -398,14 +430,16 @@ class PhaseAutomaton:
                 )
                 if same_change:
                     old.ranks = ranks
-                    self.transitions[-1].cause = "rank_change"
+                    last.cause = "rank_change"
                     self._pending_rank = None
                     self._pending_rank_count = 0
                     self._pending_predictions = []
                     if not few_cycles:
-                        old.predictions.append(prediction)
+                        _add(old, prediction, volume)
                     return False
-                boundary_time = prediction.t_end
+                # Online the window often starts at 0: keep time monotonic.
+                if boundary_time <= old.entry_time:
+                    boundary_time = self._end(prediction)
 
             # Pending windows with too few cycles were never added to `old`.
             carryover = [p for p in carryover if any(p is q for q in old.predictions)]
@@ -430,8 +464,10 @@ class PhaseAutomaton:
             # transition -- it already reflects the new regime (that's why
             # it fired), so it belongs to the state just opened, not the one
             # just closed. A few-cycle window only contributes its rank count.
+            # Its volume mixes both phases, so the new state's reference volume
+            # starts with the next window.
             if not few_cycles:
-                self._current_state.predictions.append(prediction)
+                _add(self._current_state, prediction, np.nan)
 
             if cause == "rank_change":
                 if self.rank_change_strategy == "retract":
@@ -443,10 +479,24 @@ class PhaseAutomaton:
                     self._pending_rank = None
                     self._pending_rank_count = 0
                     self._pending_predictions = []
+            elif cause != "frequency":
+                # The detector did not see this change; with the old phase
+                # still in its history it would fire again on the next window.
+                self._detector_state = {}
             return True
 
-        self._current_state.predictions.append(prediction)
+        _add(self._current_state, prediction, volume)
         return False
+
+    def _start(self, prediction: Prediction) -> float:
+        if self.boundary == "centre":
+            return 0.5 * (prediction.t_start + prediction.t_end)
+        return prediction.t_start
+
+    def _end(self, prediction: Prediction) -> float:
+        if self.boundary == "centre":
+            return 0.5 * (prediction.t_start + prediction.t_end)
+        return prediction.t_end
 
     def _rank_check_retract(
         self, prediction: Prediction, ranks: int, rank_differs: bool
@@ -483,7 +533,7 @@ class PhaseAutomaton:
                 self._tentative_prior = None  # survived its grace period; now permanent
 
         if rank_differs:
-            return "rank_change", prediction.t_start, rank_differs
+            return "rank_change", self._start(prediction), rank_differs
         return None, None, rank_differs
 
     def _rank_check_confirm(
@@ -524,7 +574,7 @@ class PhaseAutomaton:
         if rank_differs and self._pending_rank_count >= self.rank_confirm_windows:
             self._detector_state = {}  # reset statistical detector
             carryover = self._pending_predictions[:-1]
-            boundary = carryover[0].t_start if carryover else prediction.t_end
+            boundary = self._start(carryover[0]) if carryover else self._end(prediction)
             return "rank_change", boundary, carryover, rank_differs
         return None, None, [], rank_differs
 
@@ -805,6 +855,24 @@ class PhaseAutomaton:
         return bool(detected), new_s
 
 
+def _volume_per_cycle(prediction: Prediction, freq: float) -> float:
+    """Bytes per I/O cycle in the prediction's window; nan if unknown."""
+    window = prediction.t_end - prediction.t_start
+    if window <= 0 or freq <= 0 or not prediction.total_bytes:
+        return np.nan
+    return float(prediction.total_bytes) / (window * freq)
+
+
+def _add(state: PhaseState, prediction: Prediction, volume: float) -> None:
+    """Append a prediction to a state and update its mean volume per cycle."""
+    state.predictions.append(prediction)
+    if volume > 0:
+        n = state.volume_samples
+        mean = state.volume_per_cycle if n else 0.0
+        state.volume_per_cycle = (mean * n + volume) / (n + 1)
+        state.volume_samples = n + 1
+
+
 def windows_from_stft_prediction(prediction: Prediction) -> list[Prediction]:
     """Split one STFT Prediction into a list of single-window Predictions.
 
@@ -837,6 +905,8 @@ def windows_from_stft_prediction(prediction: Prediction) -> list[Prediction]:
 
     ranks_per_window = prediction.ranks_per_window
     has_ranks_per_window = len(ranks_per_window) == len(freqs)
+    bytes_per_window = prediction.bytes_per_window
+    has_bytes_per_window = len(bytes_per_window) == len(freqs)
 
     windows = []
     for i in range(1, len(freqs)):  # skip index 0: the whole-trace summary
@@ -846,6 +916,7 @@ def windows_from_stft_prediction(prediction: Prediction) -> list[Prediction]:
             t_start=float(t_start),
             t_end=float(t_end),
             ranks=int(ranks_per_window[i]) if has_ranks_per_window else prediction.ranks,
+            total_bytes=int(round(bytes_per_window[i])) if has_bytes_per_window else 0,
         )
         win.dominant_freq = np.array([freqs[i]])
         win.conf = np.array([confs[i] if i < len(confs) else np.nan])

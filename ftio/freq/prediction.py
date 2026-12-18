@@ -61,6 +61,7 @@ class Prediction:
         self._candidates = np.array([])
         self._ranges = np.array([])
         self._ranks_per_window = np.array([])
+        self._bytes_per_window = np.array([])
         self._metric = ""
         self._b_sampled = np.array([])
         self._burst_widths = np.array([])
@@ -265,6 +266,16 @@ class Prediction:
                 "ranks_per_window must be a numpy ndarray or list convertible to ndarray"
             )
         self._ranks_per_window = value
+
+    @property
+    def bytes_per_window(self):
+        """Bytes moved in each STFT window, aligned with `ranges` (index 0 is
+        the whole trace). Empty when the transformation does not set it."""
+        return self._bytes_per_window
+
+    @bytes_per_window.setter
+    def bytes_per_window(self, value):
+        self._bytes_per_window = np.asarray(value, dtype=float)
 
     @property
     def metric(self):
