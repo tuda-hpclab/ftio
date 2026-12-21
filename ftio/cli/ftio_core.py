@@ -135,7 +135,7 @@ def _run_offline_phase_automaton(
             continue
 
         aut = PhaseAutomaton.from_args(args)
-        aut.boundary = "centre"  # fixed-size offline windows
+        aut.boundary = getattr(args, "pa_boundary", "start")  # offline windows
         aut.build(windows)
         aut.print_summary()
         aut.print_graph()

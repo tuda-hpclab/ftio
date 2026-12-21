@@ -959,6 +959,29 @@ def test_centre_boundary_still_merges_period_then_rank_change():
     assert aut.states[1].ranks == 128
 
 
+def test_start_boundary_places_a_period_change_at_window_start():
+    aut = PhaseAutomaton(method=None, period_ratio_threshold=1.5, boundary="start")
+    for t0, period in [(0, 10), (90, 20), (180, 20)]:
+        aut.step(_win(period, t0))
+    assert aut.transitions[0].timestamp == 90.0  # start of window 90-190
+
+
+def test_start_boundary_still_merges_period_then_rank_change():
+    aut = PhaseAutomaton(method=None, period_ratio_threshold=1.5, boundary="start")
+    for t0, period, ranks in [(0, 10, 64), (90, 20, 64), (180, 20, 128), (270, 20, 128)]:
+        aut.step(_win(period, t0, ranks))
+    assert len(aut.states) == 2
+    assert aut.states[1].ranks == 128
+
+
+def test_offline_boundary_defaults_to_start():
+    from ftio.parse.args import parse_args
+
+    assert parse_args(["-e", "no"], "ftio").pa_boundary == "start"
+    args = parse_args(["-e", "no", "--pa-boundary", "centre"], "ftio")
+    assert args.pa_boundary == "centre"
+
+
 def test_volume_trigger_separates_phases_with_the_same_period():
     # Same 10 s period, 4x the bytes per cycle from 300 s; the window at 270 s
     # straddles both phases and must not open a third state.

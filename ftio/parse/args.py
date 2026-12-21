@@ -769,6 +769,18 @@ Full documentation:
             ),
         )
         group.add_argument(
+            "--pa-boundary",
+            "--pa_boundary",
+            dest="pa_boundary",
+            choices=["start", "centre"],
+            default="start",
+            help=(
+                "Offline STFT only: place a phase boundary at the start (default) "
+                "or the centre of the first window that shows the change. The start "
+                "gives the smaller error. Online always uses the detection time."
+            ),
+        )
+        group.add_argument(
             "--pa-min-cycles",
             "--pa_min_cycles",
             dest="pa_min_cycles",

@@ -180,10 +180,12 @@ class PhaseAutomaton:
       boundary : str  (default "edge")
           Where a transition is placed in the window that triggered it.
           "edge": period and volume changes at the window end, rank changes at
-          the window start. "centre": every cause at the window centre, the
-          best single estimate for fixed-size offline STFT windows. Online the
-          window often spans the whole run, so its centre lies far in the past;
-          keep "edge" there.
+          the window start. "start": every cause at the window start, the
+          smallest error for fixed-size offline STFT windows (a window only
+          reports the new period once the new phase dominates it, so later
+          points add delay). "centre": every cause at the window centre. Online
+          the window often spans the whole run, so its start and centre carry
+          no information; keep "edge" there.
 
     Usage (online):
         aut = PhaseAutomaton(method="cusum", rank_changes_trigger=True)
@@ -216,8 +218,10 @@ class PhaseAutomaton:
             raise ValueError(
                 f"rank_change_strategy must be 'retract' or 'confirm', got {rank_change_strategy!r}"
             )
-        if boundary not in ("edge", "centre"):
-            raise ValueError(f"boundary must be 'edge' or 'centre', got {boundary!r}")
+        if boundary not in ("edge", "start", "centre"):
+            raise ValueError(
+                f"boundary must be 'edge', 'start' or 'centre', got {boundary!r}"
+            )
         self.boundary = boundary
         self.volume_ratio_threshold = volume_ratio_threshold
         self.method = method
@@ -317,7 +321,7 @@ class PhaseAutomaton:
         cause: str | None = None
         # Only a rank-change cause overrides the boundary time (both
         # strategies can place it earlier than this window's own end); every
-        # other cause uses the window end (or centre, see `boundary`). `carryover`
+        # other cause uses the window end (or start/centre, see `boundary`). `carryover`
         # (confirm strategy only) lists earlier windows to move to the new
         # state -- see _rank_check_confirm.
         rank_boundary: float | None = None
@@ -496,6 +500,8 @@ class PhaseAutomaton:
     def _end(self, prediction: Prediction) -> float:
         if self.boundary == "centre":
             return 0.5 * (prediction.t_start + prediction.t_end)
+        if self.boundary == "start":
+            return prediction.t_start
         return prediction.t_end
 
     def _rank_check_retract(
