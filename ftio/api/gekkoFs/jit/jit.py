@@ -5,12 +5,12 @@ data in to staging out. It also handles pre- and post-application calls.
 
 Author: Ahmad Tarraf
 Copyright (c) 2024-2026 TU Darmstadt, Germany
-Version: v0.0.9
+Version: v0.1.0
 Date: Aug 2024
 
 Licensed under the BSD 3-Clause License.
 For more information, see the LICENSE file in the project root:
-https://github.com/tuda-parallel/FTIO/blob/main/LICENSE
+https://github.com/tuda-hpclab/ftio/blob/main/LICENSE
 """
 
 import sys
@@ -46,6 +46,7 @@ from ftio.api.gekkoFs.jit.setup_helper import (  # set_env,
     parse_options,
     print_settings,
     save_bandwidth,
+    save_ftio_state,
     save_hosts_file,
     set_dir_gekko,
     snapshot_directory,
@@ -132,6 +133,7 @@ def main() -> None:
         # ------------------------------------------------------------------
         runtime.print_and_save_time(settings)
         save_bandwidth(settings)
+        save_ftio_state(settings)
         log_execution(settings)
         save_hosts_file(settings)
         snapshot_directory(settings)
@@ -145,6 +147,8 @@ def main() -> None:
         # Cleanup
         soft_kill(settings)
         hard_kill(settings)
+        # A failed run keeps its flush log too.
+        save_ftio_state(settings)
 
     if error == 0:
         console.print("[bold green]############### JIT completed ###############[/]")

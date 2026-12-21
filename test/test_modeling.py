@@ -788,6 +788,69 @@ def test_min_cycles_keeps_genuinely_fast_periodic_io():
     assert aut.states[0].period == pytest.approx(2.0, rel=1e-3)
 
 
+def test_min_cycles_admits_exactly_two_cycles_despite_float_rounding():
+    # STFT window edges are floats: here 70.8 s holds exactly 2 periods of
+    # 35.4 s, but (103.1 - 32.3) * 2 / 70.8 == 1.9999999999999996.
+    t0 = 0.1 * 323
+    aut = PhaseAutomaton(method=None, min_cycles=2.0)
+    aut.step(_windowed_pred(2 / 70.8, t0, t0 + 70.8))
+    assert len(aut.states) == 1
+
+
+def _stft_window(period: float, t_start: float, ranks: int) -> Prediction:
+    """One 100 s STFT window (windows step by 90 s, so they overlap by 10 s)."""
+    p = _windowed_pred(1 / period, t_start, t_start + 100.0)
+    p.ranks = ranks
+    return p
+
+
+@pytest.mark.parametrize("strategy", ["retract", "confirm"])
+def test_resize_seen_as_period_then_rank_change_opens_one_state(strategy):
+    # The period flips in window 2 (boundary at its end, 190 s); the majority
+    # rank count flips in window 3 (boundary at its start, 180 s). One change.
+    aut = PhaseAutomaton(
+        method=None,
+        period_ratio_threshold=1.5,
+        rank_change_strategy=strategy,
+    )
+    for t0, period, ranks in [(0, 10, 64), (90, 20, 64), (180, 20, 128), (270, 20, 128)]:
+        aut.step(_stft_window(period, t0, ranks))
+
+    assert len(aut.states) == 2
+    assert len(aut.transitions) == 1
+    assert aut.transitions[0].cause == "rank_change"
+    assert aut.states[1].ranks == 128
+    assert aut.states[0].exit_time == aut.states[1].entry_time == 190.0
+
+
+def test_online_resizes_with_window_from_zero_each_open_a_state():
+    # Online the window spans [0, now], so every rank boundary (window start)
+    # is 0. Two separate resizes must still give three states, in time order.
+    aut = PhaseAutomaton(method=None)
+    for t_end, ranks in [(100, 64), (200, 64), (300, 128), (400, 128), (500, 256)]:
+        p = _windowed_pred(1 / 10.0, 0.0, float(t_end))
+        p.ranks = ranks
+        aut.step(p)
+
+    assert [s.ranks for s in aut.states] == [64, 128, 256]
+    times = [t.timestamp for t in aut.transitions]
+    assert times == sorted(times) and times[-1] == 500.0
+    assert all(s.duration >= 0 for s in aut.states)
+
+
+def test_rank_change_in_a_few_cycle_window_is_not_lost():
+    # Window 2 holds 100 s / 150 s = 0.67 cycles: its period is dropped, but
+    # its rank count is real and marks the resize at the window start.
+    aut = PhaseAutomaton(method=None, min_cycles=2.0)
+    for t0, period, ranks in [(0, 10, 64), (90, 150, 128), (180, 10, 128)]:
+        aut.step(_stft_window(period, t0, ranks))
+
+    assert len(aut.transitions) == 1
+    assert aut.transitions[0].timestamp == 90.0
+    assert aut.states[1].ranks == 128
+    assert aut.states[1].period == pytest.approx(10.0)  # from the next window
+
+
 # ---------------------------------------------------------------------------
 # RedisAutomatonLibrary — same semantics as AutomatonLibrary, Redis-backed.
 # Skipped unless the optional `redis` + `fakeredis` packages are installed
@@ -872,3 +935,75 @@ class TestRedisAutomatonLibrary:
         monkeypatch.setattr(mod.importlib.util, "find_spec", lambda name: None)
         with pytest.raises(ImportError, match="redis"):
             mod.RedisAutomatonLibrary()
+
+
+def _win(period: float, t_start: float, ranks: int = 2, nbytes: int = 0):
+    p = _stft_window(period, t_start, ranks)
+    p.total_bytes = nbytes
+    return p
+
+
+def test_centre_boundary_places_a_period_change_mid_window():
+    aut = PhaseAutomaton(method=None, period_ratio_threshold=1.5, boundary="centre")
+    for t0, period in [(0, 10), (90, 20), (180, 20)]:
+        aut.step(_win(period, t0))
+    assert aut.transitions[0].timestamp == 140.0  # centre of window 90-190
+
+
+def test_centre_boundary_still_merges_period_then_rank_change():
+    aut = PhaseAutomaton(method=None, period_ratio_threshold=1.5, boundary="centre")
+    for t0, period, ranks in [(0, 10, 64), (90, 20, 64), (180, 20, 128), (270, 20, 128)]:
+        aut.step(_win(period, t0, ranks))
+    assert len(aut.states) == 2
+    assert aut.transitions[0].cause == "rank_change"
+    assert aut.states[1].ranks == 128
+
+
+def test_start_boundary_places_a_period_change_at_window_start():
+    aut = PhaseAutomaton(method=None, period_ratio_threshold=1.5, boundary="start")
+    for t0, period in [(0, 10), (90, 20), (180, 20)]:
+        aut.step(_win(period, t0))
+    assert aut.transitions[0].timestamp == 90.0  # start of window 90-190
+
+
+def test_start_boundary_still_merges_period_then_rank_change():
+    aut = PhaseAutomaton(method=None, period_ratio_threshold=1.5, boundary="start")
+    for t0, period, ranks in [(0, 10, 64), (90, 20, 64), (180, 20, 128), (270, 20, 128)]:
+        aut.step(_win(period, t0, ranks))
+    assert len(aut.states) == 2
+    assert aut.states[1].ranks == 128
+
+
+def test_offline_boundary_defaults_to_start():
+    from ftio.parse.args import parse_args
+
+    assert parse_args(["-e", "no"], "ftio").pa_boundary == "start"
+    args = parse_args(["-e", "no", "--pa-boundary", "centre"], "ftio")
+    assert args.pa_boundary == "centre"
+
+
+def test_volume_trigger_separates_phases_with_the_same_period():
+    # Same 10 s period, 4x the bytes per cycle from 300 s; the window at 270 s
+    # straddles both phases and must not open a third state.
+    vols = [100, 100, 100, 250, 400, 400, 400]
+    aut = PhaseAutomaton(method=None, volume_ratio_threshold=2.0)
+    for i, v in enumerate(vols):
+        aut.step(_win(10, 90.0 * i, nbytes=v * 10))  # 10 cycles per window
+    assert len(aut.states) == 2
+    assert aut.transitions[0].cause == "volume"
+
+
+def test_volume_trigger_off_by_default():
+    aut = PhaseAutomaton(method=None)
+    for i, v in enumerate([100, 100, 400, 400]):
+        aut.step(_win(10, 90.0 * i, nbytes=v * 10))
+    assert len(aut.states) == 1
+
+
+def test_period_ratio_transition_does_not_leave_the_detector_to_fire_again():
+    # ksigma still held the old phase after a period-ratio transition and
+    # opened a duplicate state with the same period on the next window.
+    aut = PhaseAutomaton(method="ksigma", period_ratio_threshold=1.5)
+    for i in range(16):
+        aut.step(_win(10 if i < 8 else 20, 90.0 * i))
+    assert len(aut.states) == 2

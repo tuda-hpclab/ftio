@@ -5,12 +5,12 @@ monitor log files, and wait for specific lines or files to appear.
 
 Author: Ahmad Tarraf
 Copyright (c) 2024-2026 TU Darmstadt, Germany
-Version: v0.0.9
+Version: v0.1.0
 Date: Aug 2024
 
 Licensed under the BSD 3-Clause License.
 For more information, see the LICENSE file in the project root:
-https://github.com/tuda-parallel/FTIO/blob/main/LICENSE
+https://github.com/tuda-hpclab/ftio/blob/main/LICENSE
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ import os
 import re
 import signal
 import subprocess
+import threading
 import time
 from datetime import datetime
 
@@ -351,7 +352,20 @@ def monitor_log_file(file: str, src: str = "") -> multiprocessing.Process:
     """
     monitor_process = multiprocessing.Process(target=print_file, args=(file, src))
     monitor_process.daemon = True
-    monitor_process.start()
+    # Fork with default handlers: print_file resets them too, but a pre-app call
+    # that ends in milliseconds (Nek5000's echo) is terminated before the child
+    # gets there, and the inherited handler then ran exit_routine in the child.
+    # signal.signal only works in the main thread; other threads keep the old path.
+    saved = {}
+    if threading.current_thread() is threading.main_thread():
+        sigs = (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", None))
+        saved = {s: signal.getsignal(s) for s in sigs if s is not None}
+        reset_signal_handlers_to_default()
+    try:
+        monitor_process.start()
+    finally:
+        for s, handler in saved.items():
+            signal.signal(s, handler)
 
     return monitor_process
 
