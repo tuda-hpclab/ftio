@@ -10,7 +10,8 @@ Each row is PhaseVector.as_dict() plus:
   label_index, label_vote, vote_purity    truth labels, for evaluation only
 
 FTIO options per dataset come from holdout_eval.ftio_options.
-Runs where FTIO finds no phase are listed under "failed".
+Runs where FTIO finds no phase are listed under "failed". If a dataset has no
+traces, the script stops and does not write a table.
 
 Usage: python pa/phase_table.py [--out pa/phase_table.json]
 """
@@ -98,6 +99,11 @@ def rows_of_dataset(source: str, ds: str, args: list[str], failed: list) -> list
     truth_files = sorted(
         glob.glob(f"{ds}_truth/*.json"), key=lambda p: int(os.path.basename(p)[:-5])
     )
+    if not any(find_trace(ds, os.path.basename(tf)[:-5]) for tf in truth_files):
+        raise SystemExit(
+            f"no runs found in {ds}: expected <ranks>.json[l] there and in {ds}_truth. "
+            "Set FTIO_SYNTHETIC to the folder with the traces. No table was written."
+        )
     for tf in truth_files:
         p = os.path.basename(tf)[:-5]
         trace = find_trace(ds, p)
