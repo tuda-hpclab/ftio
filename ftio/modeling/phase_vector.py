@@ -34,7 +34,13 @@ IO_MODES = {
 
 # FTIO options for the automaton: it needs STFT windows, no plots are wanted, and
 # without the period-ratio trigger short traces rarely leave their first state
-FTIO_ARGS = ["-e", "no", "-tr", "stft", "--pa-period-ratio", "1.5"]
+# fmt: off
+FTIO_ARGS = [
+    "-e", "no", "-tr", "stft",
+    "--stft_window", "rule", "--stft_peak", "harmonic_acf", "--stft_step", "0.35",
+    "--pa-method", "none", "--pa-period-ratio", "2.5", "--pa-volume-ratio", "2.5",
+]
+# fmt: on
 
 # (time, bandwidth); b[i] holds from t[i] until t[i+1]
 Signal = tuple[np.ndarray, np.ndarray]

@@ -529,5 +529,6 @@ def test_phase_vectors_automaton_uses_pa_boundary(extra, boundary):
     args = parse_args([*FTIO_ARGS, "--pa-method", "none", *extra], "ftio")
     aut = _automaton(args)
     assert aut.boundary == boundary
-    assert aut.period_ratio_threshold == 1.5
+    assert aut.period_ratio_threshold == 2.5
+    assert aut.volume_ratio_threshold == 2.5
     assert aut.method is None

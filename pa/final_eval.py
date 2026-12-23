@@ -71,6 +71,9 @@ def main() -> None:
     parser.add_argument("--table", default="pa/phase_table_r2.json")
     parser.add_argument("--out", default="pa/final_r2.json")
     a = parser.parse_args()
+    for path in (a.table, a.out):  # the final result of 2026-12-09 must not be replaced
+        if os.path.exists(path):
+            parser.error(f"{path} exists, choose another --table and --out")
 
     present = build(a.table)
     missing = [d for d in R2 if d not in present]
