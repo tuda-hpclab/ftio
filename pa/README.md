@@ -25,28 +25,29 @@ for the final test, are logged in `test_data_log.md`.
 
 ## Status of the methods
 
-Numbers from the tables rebuilt on 2026-12-23, with phase boundaries at the
-window start (the `--pa-boundary` default since 2026-12-21). Synthetic data,
+Numbers from the tables rebuilt on 2026-12-23 with the new `FTIO_ARGS` (window
+rule, harmonic_acf, step 0.35, period and volume ratio 2.5). Synthetic data,
 leave one dataset out, vote labels; weights are read_fraction,
 relative_volume, period, chosen on all 13 datasets.
 
 | method | weights | held | train | ARI | R@1 |
 |---|---|---|---|---|---|
-| hand weights | 1, 1, 1 | 34/36 | 173/173 | 0.96 | 191/209 |
-| `ssl_train.py` | 0, 0, 3 | 29/36 | 153/173 | 0.75 | 179/209 |
-| `ssl_teacher.py` | 0.60, 0.90, 1.50 | 32/36 | 166/173 | 0.88 | 182/209 |
-| `ssl_agreement.py`, centre | 2.25, 0, 0.75 | 35/36 | 173/173 | 0.97 | 178/209 |
+| hand weights | 1, 1, 1 | 37/37 | 176/176 | 1.00 | 196/213 |
+| `ssl_train.py` | 0, 0, 3 | 34/37 | 155/176 | 0.81 | 183/213 |
+| `ssl_teacher.py` | 0, 1.50, 1.50 | 34/37 | 176/176 | 0.97 | 195/213 |
+| `ssl_agreement.py`, centre | 2.25, 0, 0.75 | 37/37 | 176/176 | 1.00 | 191/213 |
 
 - `ssl_train.py` is the only method that is contrastive on augmented views. It
   collapses onto period alone: once the common shift is removed, log_period
   has almost no noise (about 0.026) and relative_volume has 0.14, so period
   always wins, for any tau from 0.03 to 1. Training removes the common shift,
   but the scoring matcher runs with `run_shift` off; with `run_shift` and
-  `trend="local"` the period-only weights reach held 34/36. Tried and dropped.
+  `trend="local"` the period-only weights reached held 34/36 (old tables, not
+  rerun). Tried and dropped.
 - `ssl_teacher.py`, `ssl_student.py` and `ssl_agreement.py` learn from the
   hand-weight matcher's decisions (self-training), not from augmented views.
-- No learned weights clearly beat the hand weights: the agreement centre is
-  one held-out phase ahead and lower in R@1, and 96 of 231 grid points tie.
+- No learned weights beat the hand weights: the agreement centre matches
+  equally well but is lower in R@1, and 106 of 231 grid points tie.
 - The final test (r2, 2026-12-09) used the weights frozen before the rebuild.
   Its main configuration is the hand weights (1, 1, 1), compared against
   `ssl_teacher.py` (1.2, 0.15, 1.65), `ssl_agreement.py` (centre 2.10, 0, 0.90),
@@ -62,8 +63,8 @@ relative_volume, period, chosen on all 13 datasets.
 - `usable` drops the short stubs at a run's end (e.g. 0.2 s): their period is
   fine but their relative_volume is ~0. It does not filter by window count,
   because 1-window phases have accurate periods on synthetic data. With
-  boundaries at the window start no such stub is left: all 209 synthetic
-  phases are usable (before: 176 of 210).
+  boundaries at the window start no such stub is left: all 213 synthetic
+  phases are usable (with boundaries at the window end: 176 of 210).
 - The tables of 2026-12-09 (boundaries at the window end) are kept as
   `phase_table_2026-12-09.json` and `phase_table_r1_2026-12-09.json`.
   `phase_table_synthetic11.json` and the r2 table also use the old boundaries.
@@ -103,7 +104,8 @@ Simulated scaling (`scale_view`), from pairs of synthetic runs:
   grow slightly with p), strong ~0.8 (0.41 ... 0.96).
 - `EPS_SD = 0.01`: the residual grows ~0.01 per log k.
 - `SCALE_JITTER_SD["log_period"] = 0.026`: median `period_step_sd` of the
-  synthetic phases, used for phases without one. `JITTER_SD`'s 0.10 is not
+  synthetic phases, used for phases without one. Measured with the old FTIO
+  settings; it is 0.048 with the new ones, not updated yet. `JITTER_SD`'s 0.10 is not
   used here because it includes the trend's shape error.
 
 The scripts that measured these values (`trend_residual.py`,
