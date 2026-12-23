@@ -41,13 +41,16 @@ from ftio.modeling.phase_matcher import (
     phase_distance,
 )
 from ftio.modeling.phase_vector import (
+    FTIO_ARGS,
     IOMode,
     PhaseVector,
     RunContext,
+    _automaton,
     from_automaton,
     label_recurrences,
     request_size_in,
 )
+from ftio.parse.args import parse_args
 from ftio.parse.extract import _rank_requests
 
 
@@ -514,3 +517,17 @@ def test_run_shift_needs_two_phases():
     matcher.match_run(make_run(2, [(10.0, 26.0), (10.0, 72.0)]))
     matches = matcher.match_run(make_run(32, [(1.0, 2.6)]))
     assert [m.case for m in matches] == [NEW_FAMILY]
+
+
+@pytest.mark.parametrize(
+    "extra, boundary", [([], "start"), (["--pa-boundary", "centre"], "centre")]
+)
+def test_phase_vectors_automaton_uses_pa_boundary(extra, boundary):
+    # phase_vectors() builds its automaton like `ftio --phase-automaton`: offline
+    # boundaries follow --pa-boundary (default start), and the other --pa-*
+    # options still arrive
+    args = parse_args([*FTIO_ARGS, "--pa-method", "none", *extra], "ftio")
+    aut = _automaton(args)
+    assert aut.boundary == boundary
+    assert aut.period_ratio_threshold == 1.5
+    assert aut.method is None

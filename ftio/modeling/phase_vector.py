@@ -415,6 +415,14 @@ def _prediction(trace: str, ftio_args: list[str] | None, mode: str | None = None
     return prediction, args, signals, requests
 
 
+def _automaton(args) -> PhaseAutomaton:
+    """Phase automaton for offline STFT windows, configured like `ftio --phase-automaton`
+    (ftio_core.py): the --pa-* options plus --pa-boundary (default: window start)."""
+    aut = PhaseAutomaton.from_args(args)
+    aut.boundary = getattr(args, "pa_boundary", "start")
+    return aut
+
+
 def phase_vectors(
     trace: str,
     ftio_args: list[str] | None = None,
@@ -425,6 +433,8 @@ def phase_vectors(
     By default, phases are detected on the sum of all read and write signals,
     so a phase that writes and reads back (e.g. a checkpoint) stays one phase;
     the read and write bytes of each phase are kept in PhaseVector.io.
+    Phase boundaries follow --pa-boundary (default: the start of the first
+    window that shows the change), as in `ftio --phase-automaton`.
 
     Args:
         trace: path of one trace file.
@@ -445,7 +455,7 @@ def phase_vectors(
     windows = windows_from_stft_prediction(prediction) if prediction else []
     if not windows:
         raise ValueError(f"PhaseVector: no per-window STFT sequence for {trace}")
-    aut = PhaseAutomaton.from_args(args)
+    aut = _automaton(args)
     aut.build(windows)
     if not aut.states:
         raise ValueError(
