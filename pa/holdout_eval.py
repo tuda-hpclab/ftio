@@ -1,7 +1,7 @@
 """Leave-one-out evaluation of the phase matchers without circular matching.
 
 Per synthetic dataset the largest run is held out, the others are training
-runs. FTIO options come from loo_final/pm/<dataset>/*/command.txt.
+runs. FTIO options: BASE_ARGS plus the window in STFT_WINDOW.
 Matchers: alignment, assignment, assignment + recurrences.
 Features: "clean" (read_fraction, relative_volume, bytes_per_rank) and
 "rf+rv+period".
@@ -27,7 +27,6 @@ Usage: python pa/holdout_eval.py > pa/holdout_eval.out
 import glob
 import json
 import os
-import shlex
 from collections import Counter, defaultdict
 
 import numpy as np
@@ -41,6 +40,18 @@ from ftio.parse.ftio_to_extrap import build_experiment, fit_models
 from ftio.parse.record import Record
 
 BASE_ARGS = ["-e", "no", "-tr", "stft", "--pa-period-ratio", "1.5", "--pa-method", "none"]
+
+# STFT window per dataset, set by hand; all others use FTIO's automatic window
+STFT_WINDOW = {
+    "synthetic_3states_reordered_diff": "150s",
+    "synthetic_3states_reordered_diff_iter": "200s",
+    "synthetic_3states_reordered_same": "150s",
+    "synthetic_3states_reordered_same_iter": "200s",
+    "synthetic_3states_repeated": "150s",
+    "synthetic_3states_weak_malleable": "150s",
+    "synthetic_3states_weak_mixrw_iter": "200s",
+    "synthetic_3states_weak_mixrw_v2": "200s",
+}
 
 FEATURE_SETS = {
     "clean": FEATURES,
@@ -57,13 +68,9 @@ MATCHERS = {
 # data
 # ---------------------------------------------------------------------------
 def ftio_options(ds: str) -> tuple[list[str], bool]:
-    """FTIO arguments and allow_negative_exponents of loo_final for a dataset."""
-    for path in glob.glob(f"{ROOT}/loo_final/pm/{ds}/*/command.txt"):
-        with open(path) as fh:
-            words = shlex.split(fh.read())
-        args = words[words.index("-e") :]
-        return args, "--allow-negative-exponents" in words
-    return BASE_ARGS, "strong" in ds
+    """FTIO arguments of a dataset, and whether its period models may decrease."""
+    window = ["--stft_window", STFT_WINDOW[ds]] if ds in STFT_WINDOW else []
+    return BASE_ARGS + window, "strong" in ds
 
 
 def truth_label(v, truth) -> tuple[str, float]:

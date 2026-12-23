@@ -9,7 +9,7 @@ Each row is PhaseVector.as_dict() plus:
   usable                    label-free training filter: finite features, >= 1 period long
   label_index, label_vote, vote_purity    truth labels, for evaluation only
 
-FTIO options per dataset come from loo_final (holdout_eval.ftio_options).
+FTIO options per dataset come from holdout_eval.ftio_options.
 Runs where FTIO finds no phase are listed under "failed".
 
 Usage: python pa/phase_table.py [--out pa/phase_table.json]
@@ -29,19 +29,16 @@ from truth_labels import label_run
 from ftio.modeling.phase_vector import FTIO_ARGS, phase_vectors
 
 EXPORT = f"{ROOT}/campaign/export"  # HACC-IO and IOR, not used yet
-# added after FTIO_ARGS, for datasets without loo_final options (later: HACC/IOR,
-# whose campaign used this setting)
+# added after FTIO_ARGS for HACC-IO and IOR, as in their campaign
 EXTRA_ARGS = ["--pa-method", "none"]
 FEATURES = ("read_fraction", "relative_volume", "period")
 MIN_PERIODS = 1.0  # usable: duration >= MIN_PERIODS x period
 
 
 # training datasets: the 11 the first baseline (feature_sweep, ssl_eval) was
-# scored on (10 with loo_final options, 2states_weak_malleable with the base
-# ones; that table is kept as pa/phase_table_synthetic11.json), plus the two
-# 3-state strong-scaling datasets with the base options (no loo_final entry),
-# so strong scaling is not a single dataset. The *_ts folders are left out
-# until their FTIO options are known.
+# scored on, plus the two 3-state strong-scaling datasets, so strong scaling is
+# not a single dataset. The *_ts folders are left out until their FTIO options
+# are known.
 DATASETS = (
     "synthetic_2states_strong",
     "synthetic_2states_weak",
@@ -68,9 +65,9 @@ def sources() -> list[tuple[str, str]]:
 
 
 def dataset_args(source: str, dataset: str) -> list[str]:
-    """FTIO options added after FTIO_ARGS: loo_final's for synthetic data."""
+    """FTIO options added after FTIO_ARGS."""
     if source == "synthetic":
-        args, _ = ftio_options(dataset)  # falls back to the base options
+        args, _ = ftio_options(dataset)
         return args
     return EXTRA_ARGS
 
