@@ -107,6 +107,28 @@ def local_trend_at(points: list[tuple[int, float]], at: int, k: int = 2) -> floa
     return float(np.exp(intercept + slope * np.log(at)))
 
 
+def assignment_margins(
+    cost: np.ndarray, rows: np.ndarray, cols: np.ndarray, n_families: int
+) -> list[float]:
+    """How much the run's total cost rises if a phase may not take its match.
+
+    One value per phase, near 0 if another assignment of the run was almost as
+    good. The columns from n_families on are "new family" slots, which are all
+    the same choice. NaN if a phase had no other choice (first run).
+    """
+    total = cost[rows, cols].sum()
+    margins = []
+    for i, j in zip(rows, cols, strict=True):
+        other = cost.copy()
+        other[i, j if j < n_families else slice(n_families, None)] = np.inf
+        if np.isinf(other[i]).all():
+            margins.append(np.nan)
+            continue
+        r, c = linear_sum_assignment(other)
+        margins.append(float(other[r, c].sum() - total))
+    return margins
+
+
 TRENDS = {"global": (trend_at, MIN_TREND_RANKS), "local": (local_trend_at, 2)}
 
 
@@ -226,8 +248,10 @@ class AssignmentMatcher(PhaseMatcher):
         cost = self.cost_matrix(assigned, fids)
         rows, cols = linear_sum_assignment(cost)  # rows come back sorted
 
+        margins = assignment_margins(cost, rows, cols, len(fids))
+
         found = {}  # phase_id -> Match
-        for i, j in zip(rows, cols, strict=True):
+        for i, j, margin in zip(rows, cols, margins, strict=True):
             v = assigned[i]
             if j < len(fids):
                 fid = fids[j]
@@ -237,7 +261,7 @@ class AssignmentMatcher(PhaseMatcher):
                 self.families[fid] = PhaseFamily(fid)
                 case = NEW_FAMILY
             self.families[fid].members.append(v)
-            found[v.phase_id] = Match(v, fid, case, float(cost[i, j]))
+            found[v.phase_id] = Match(v, fid, case, float(cost[i, j]), margin)
         for v in repeats:  # in run order, so a repeat's first visit is known
             first = found[v.same_as].phase
             fid = found[v.same_as].family_id

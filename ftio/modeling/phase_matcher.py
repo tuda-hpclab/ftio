@@ -176,6 +176,7 @@ class Match:
     family_id: int
     case: str  # SAME_RANKS, NEW_RANKS or NEW_FAMILY
     cost: float = 0.0  # distance to the family
+    margin: float = np.nan  # how clear the match is (AssignmentMatcher only)
 
 
 class PhaseMatcher:
